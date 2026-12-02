@@ -1,4 +1,4 @@
-import * as L from './logic.js';
+import * as L from './logic.js?v=3';
 const { store } = L;
 
 // ---------- helpers ----------
@@ -420,6 +420,12 @@ const LIVE = {
     return `<div class="row ${Math.abs(mk - g.calorieGoal) > 50 ? 'warnc' : 'muted'}"><span>Macros add up to</span><span class="num">${kcal(mk)} kcal</span></div>`;
   },
   obPlan() { return planPreview(ui.ob); },
+  autoNote() {
+    const p = store.profile;
+    return p.auto === false
+      ? `<div class="autonote custom">${I(P.pen, 15, 2)} <span>Custom targets: they won't change as your weight changes.</span><button class="link sm" data-act="useAuto">Use automatic</button></div>`
+      : `<div class="autonote">${I(P.refresh, 15, 2)} <span>Automatic: recalculated from your trend weight and plan as you go.</span></div>`;
+  },
 };
 
 // ---------- FOODS ----------
@@ -481,7 +487,15 @@ function lineChart(points, target) {
 function planCard() {
   const p = store.profile;
   const trend = L.trendWeight(store.weights) || p.weightKg;
-  const g = L.calcGoals({ ...p, weightKg: trend, targetKg: p.targetKg, measuredTdee: p.measuredTdee });
+  const g = L.calcGoals({ ...p, weightKg: trend });
+  // Pace and arrival from the daily target you actually follow (may be custom).
+  const dir = p.goal === 'gain' ? 1 : -1;
+  const actualRate = (p.calorieGoal - g.tdee) * dir > 0 ? Math.abs(p.calorieGoal - g.tdee) * 7 / 7700 : 0;
+  if (p.goal !== 'maintain' && (p.auto === false || Math.abs(p.calorieGoal - g.calories) > 20)) {
+    g.realRate = actualRate;
+    g.weeks = actualRate > 0.01 ? Math.abs(trend - p.targetKg) / actualRate : null;
+    g.eta = g.weeks ? L.addDays(new Date(), Math.round(g.weeks * 7)).getTime() : null;
+  }
   const start = p.startKg || p.weightKg;
   const total = Math.abs(start - p.targetKg);
   const pct = p.goal === 'maintain' || !total ? 0 : Math.max(0, Math.min(1, (p.goal === 'lose' ? start - trend : trend - start) / total));
@@ -494,7 +508,7 @@ function planCard() {
          <div class="track"><i style="width:${pct * 100}%"></i><span style="left:${pct * 100}%"></span></div>
          <div class="row sm muted"><span>Started ${wt(start)}</span><span>${wt(Math.abs(trend - p.targetKg))} to go</span></div>
          <div class="plan-stats">
-           <div><b class="num">${g.eta ? new Date(g.eta).toLocaleDateString('en-GB', { day: 'numeric', month: 'short' }) : '—'}</b><small>${g.eta ? `≈ ${Math.round(g.weeks)} weeks` : 'Estimated arrival'}</small></div>
+           <div><b class="num">${g.eta ? new Date(g.eta).toLocaleDateString('en-GB', { day: 'numeric', month: 'short' }) : '—'}</b><small>${g.eta ? `≈ ${Math.round(g.weeks)} weeks` : 'No progress at this intake'}</small></div>
            <div><b class="num">${n1(g.realRate)} kg</b><small>per week</small></div>
            <div><b class="num">${kcal(p.calorieGoal)}</b><small>kcal a day</small></div>
          </div>`}
@@ -562,8 +576,9 @@ function settingsView() {
   <h3>Daily targets · tap to edit</h3>
   <div class="group">${goalRow('calorieGoal', 'Calories', 'kcal', 'ck')}${goalRow('proteinGoal', 'Protein', 'g', 'cp')}${goalRow('carbsGoal', 'Carbs', 'g', 'cc')}${goalRow('fatGoal', 'Fat', 'g', 'cf')}${goalRow('waterGoalMl', 'Water', 'ml', 'cw')}
     <div data-live="goalCheck">${LIVE.goalCheck()}</div></div>
-  <button class="btn ghost" data-act="recalc">${I(P.refresh, 18, 2)} Recalculate my plan</button>
-  <p class="foot">${p.sex === 'male' ? 'Male' : 'Female'}, ${p.age}, ${Math.round(p.heightCm)} cm, ${wt(p.weightKg)}${p.bodyFat ? `, ${p.bodyFat}% body fat` : ''}, ${L.ACTIVITY[p.activity].label.toLowerCase()}, ${p.goal === 'maintain' ? 'maintaining' : `${p.goal === 'lose' ? 'losing' : 'gaining'} ${p.rate} kg a week to ${wt(p.targetKg)}`}.${p.measuredTdee ? ` Using your measured maintenance (${kcal(p.measuredTdee)} kcal). <button class="link sm" data-act="clearTdee">Use the formula instead</button>` : ''}</p>
+  <div data-live="autoNote">${LIVE.autoNote()}</div>
+  <button class="btn ghost" data-act="recalc">${I(P.target, 18, 2)} Change my goal or target</button>
+  <p class="foot">${p.sex === 'male' ? 'Male' : 'Female'}, ${p.age}, ${Math.round(p.heightCm)} cm, ${wt(p.weightKg)}${p.bodyFat ? `, ${p.bodyFat}% body fat` : ''}, ${L.ACTIVITY[p.activity].label.toLowerCase()}, ${p.goal === 'maintain' ? 'maintaining' : `${p.goal === 'lose' ? 'losing' : 'gaining'} to ${wt(p.targetKg)} ${p.planMode === 'date' && p.targetDate ? `by ${fmtDate(p.targetDate)}` : `at ${p.rate} kg a week`}`}.${p.measuredTdee ? ` Using your measured maintenance (${kcal(p.measuredTdee)} kcal). <button class="link sm" data-act="clearTdee">Use the formula instead</button>` : ''}</p>
   <div class="group"><div class="row"><span>Metric units (kg)</span><input type="checkbox" class="sw" data-in="metric" ${metric() ? 'checked' : ''}></div></div>
 
   <h3>Photo AI</h3>
@@ -599,13 +614,16 @@ function startOnboarding(fromProfile) {
     step: 1, mode: 'recalc', sex: p.sex, age: p.age, metric: p.metric !== false, heightCm: p.heightCm,
     weightKg: tw ? n1(tw) : (latest || p.weightKg), bodyFat: p.bodyFat || null,
     activity: p.activity, goal: p.goal, rate: p.rate, targetKg: p.targetKg, measuredTdee: p.measuredTdee || null,
-  } : { step: 0, sex: 'male', age: 30, metric: true, heightCm: 170, weightKg: 70, bodyFat: null, activity: 'light', goal: 'lose', rate: 0.5, targetKg: null };
+    planMode: p.planMode || 'pace', targetDate: p.targetDate || null,
+  } : { step: 0, sex: 'male', age: 30, metric: true, heightCm: 170, weightKg: 70, bodyFat: null, activity: 'light', goal: 'lose', rate: 0.5, targetKg: null, planMode: 'pace', targetDate: null };
 }
 function planPreview(o) {
   if (o.goal === 'maintain' || !o.targetKg) return '';
+  if (o.planMode === 'date' && !o.targetDate) return `<p class="foot">Pick the date you want to reach ${wt(o.targetKg)} by.</p>`;
   const g = L.calcGoals(o);
   if (!g.eta) return `<div class="warn">The target should be ${o.goal === 'lose' ? 'below' : 'above'} your current weight.</div>`;
   return `<div class="preview-plan"><div><b class="num">${kcal(g.calories)}</b><small>kcal a day</small></div>
+    <div><b class="num">${n1(g.realRate)} kg</b><small>per week</small></div>
     <div><b class="num">${Math.round(g.weeks)}</b><small>weeks</small></div>
     <div><b class="num">${new Date(g.eta).toLocaleDateString('en-GB', { day: 'numeric', month: 'short' })}</b><small>${new Date(g.eta).getFullYear()}</small></div></div>
     ${g.warnings.map(w => `<div class="warn">${esc(w)}</div>`).join('')}`;
@@ -640,9 +658,13 @@ function onboardingView() {
   if (st === 4) {
     body = `<div class="seg">${[['lose', 'Lose'], ['maintain', 'Maintain'], ['gain', 'Gain']].map(([k, l]) => `<button class="${o.goal === k ? 'on' : ''}" data-act="ob" data-arg="goal:${k}">${l}</button>`).join('')}</div>
     ${o.goal !== 'maintain' ? `<div class="group"><div class="row"><span>Target weight</span><span class="amt"><input data-in="ob" data-arg="target" inputmode="decimal" value="${o.targetKg ? (o.metric ? n1(o.targetKg) : Math.round(kgToLb(o.targetKg))) : ''}"><span class="muted">${o.metric ? 'kg' : 'lb'}</span></span></div></div>
-      <h3>Pace per week</h3><div class="seg">${[0.25, 0.5, 0.75, 1.0].map(r => `<button class="${o.rate === r ? 'on' : ''}" data-act="ob" data-arg="rate:${r}">${o.metric ? r + ' kg' : n1(kgToLb(r)) + ' lb'}</button>`).join('')}</div>
+      <h3>How to plan it</h3>
+      <div class="seg">${[['pace', 'Steady pace'], ['date', 'By a date']].map(([k, l]) => `<button class="${o.planMode === k ? 'on' : ''}" data-act="ob" data-arg="planMode:${k}">${l}</button>`).join('')}</div>
+      ${o.planMode === 'date'
+        ? `<div class="group"><div class="row"><span>Reach it by</span><input type="date" data-in="ob" data-arg="targetDate" min="${toLocalInput(L.addDays(new Date(), 14)).slice(0, 10)}" value="${o.targetDate ? toLocalInput(o.targetDate).slice(0, 10) : ''}"></div></div>`
+        : `<div class="seg">${[0.25, 0.5, 0.75, 1.0].map(r => `<button class="${o.rate === r ? 'on' : ''}" data-act="ob" data-arg="rate:${r}">${o.metric ? r + ' kg' : n1(kgToLb(r)) + ' lb'}</button>`).join('')}</div>`}
       <div data-live="obPlan">${planPreview(o)}</div>
-      <p class="foot">0.25–0.5 kg a week is the easiest to sustain and keeps the most muscle. Each 1 kg of body fat is about 7,700 kcal.</p>` : ''}`;
+      <p class="foot">${o.planMode === 'date' ? 'Your daily calories are worked out from how much you want to change and by when, so they follow your target weight.' : 'With a steady pace, a different target changes your arrival date, not your daily calories. Choose "By a date" to have calories follow the target.'} 0.25–0.5 kg a week is the easiest to sustain and keeps the most muscle.</p>` : ''}`;
   }
   if (st === 5) {
     const r = o.res, gl = o.goals;
@@ -701,7 +723,16 @@ async function lookupBarcode(s, code) {
   try { const d = await L.offProduct(code); s.loading = false; openEditor(d, 'log'); }
   catch (e) { s.loading = false; s.err = e.message; s.notFound = /isn't in|no calorie/.test(e.message); render(); }
 }
-function applyGoals(g) { Object.assign(store.profile, { calorieGoal: g.calories, proteinGoal: g.protein, carbsGoal: g.carbs, fatGoal: g.fat }); }
+function applyGoals(g) { Object.assign(store.profile, { calorieGoal: g.calories, proteinGoal: g.protein, carbsGoal: g.carbs, fatGoal: g.fat, waterGoalMl: g.water }); }
+/// Keep daily targets in step with the plan: recalculated from your current trend weight,
+/// target and pace/date, unless you've typed your own numbers in Settings.
+function currentGoals() { const p = store.profile; return L.calcGoals({ ...p, weightKg: L.trendWeight(store.weights) || p.weightKg }); }
+async function autoUpdateGoals() {
+  const p = store.profile; if (!p || p.auto === false) return false;
+  const g = currentGoals();
+  if (g.calories === p.calorieGoal && g.protein === p.proteinGoal && g.carbs === p.carbsGoal && g.fat === p.fatGoal && g.water === p.waterGoalMl) return false;
+  applyGoals(g); await L.save('profile'); return true;
+}
 
 const ACT = {
   tab(a) { ui.tab = a; if (a === 'today') ui.day = L.startOfDay(new Date()); window.scrollTo(0, 0); render(); },
@@ -812,15 +843,16 @@ const ACT = {
   stopScan() { stopCamera(top()); render(); },
   manualFromCode() { const s = top(); openEditor(L.newDraft({ source: 'barcode', barcode: s.code, unit: 'g', amount: 100 }), 'log'); },
   range(a) { ui.range = +a; render(); },
+  async useAuto() { store.profile.auto = true; applyGoals(currentGoals()); await L.save('profile'); render(); toast(`Daily target ${kcal(store.profile.calorieGoal)} kcal`); },
   recalc() { startOnboarding(store.profile); render(); window.scrollTo(0, 0); },
   async applyTdee(a) {
-    const p = store.profile; p.measuredTdee = +a;
-    applyGoals(L.calcGoals({ ...p, weightKg: L.trendWeight(store.weights) || p.weightKg }));
+    const p = store.profile; p.measuredTdee = +a; p.auto = true;
+    applyGoals(currentGoals());
     await L.save('profile'); render(); toast('Targets updated from your real data');
   },
   async clearTdee() {
-    const p = store.profile; p.measuredTdee = null;
-    applyGoals(L.calcGoals({ ...p, weightKg: L.trendWeight(store.weights) || p.weightKg }));
+    const p = store.profile; p.measuredTdee = null; p.auto = true;
+    applyGoals(currentGoals());
     await L.save('profile'); render(); toast('Back to the formula');
   },
   async removeKey() { if (!confirm('Remove the API key from this iPhone?')) return; store.settings.apiKey = ''; await L.save('settings'); render(); },
@@ -849,7 +881,9 @@ const ACT = {
       if (!o.targetKg) o.targetKg = Math.round(o.weightKg * 0.93 * 2) / 2;
     }
     if (o.step === 4) {
+      o.goalsEdited = false;
       if (o.goal !== 'maintain' && (!o.targetKg || Math.sign(o.targetKg - o.weightKg) !== (o.goal === 'gain' ? 1 : -1))) { toast(`Set a target ${o.goal === 'lose' ? 'below' : 'above'} your current weight`); return; }
+      if (o.goal !== 'maintain' && o.planMode === 'date' && !(o.targetDate > L.addDays(new Date(), 7).getTime())) { toast('Pick a date at least a week from now'); return; }
       o.res = L.calcGoals(o);
       o.goals = { calorieGoal: o.res.calories, proteinGoal: o.res.protein, carbsGoal: o.res.carbs, fatGoal: o.res.fat, waterGoalMl: o.res.water };
     }
@@ -858,6 +892,7 @@ const ACT = {
     store.profile = {
       sex: o.sex, age: o.age, heightCm: o.heightCm, weightKg: o.weightKg, bodyFat: o.bodyFat || null, activity: o.activity, goal: o.goal, rate: o.rate,
       targetKg: o.targetKg, metric: o.metric, ...o.goals, measuredTdee: o.measuredTdee || null,
+      planMode: o.planMode || 'pace', targetDate: o.planMode === 'date' ? o.targetDate : null, auto: !o.goalsEdited,
       startKg: prev && prev.goal === o.goal && prev.targetKg === o.targetKg ? (prev.startKg || prev.weightKg) : o.weightKg,
       created: prev?.created || Date.now(),
     };
@@ -889,7 +924,11 @@ const INP = {
   hint(v) { top().hint = v; },
   answer(v) { top().answer = v; },
   itemAmt(v, i) { top().drafts[+i].amount = Math.max(0, num(v)); },
-  async goal(v, k) { store.profile[k] = Math.max(0, num(v)); await L.save('profile'); },
+  async goal(v, k) {
+    store.profile[k] = Math.max(0, num(v));
+    if (store.profile.auto !== false) { store.profile.auto = false; const el = document.querySelector('[data-live=autoNote]'); if (el) el.innerHTML = LIVE.autoNote(); }
+    await L.save('profile');
+  },
   async metric(v, k, el) { store.profile.metric = el.checked; await L.save('profile'); render(); },
   async model(v) { store.settings.model = v; await L.save('settings'); render(); },
   async region(v) { store.settings.region = v.trim(); await L.save('settings'); },
@@ -905,9 +944,10 @@ const INP = {
     }
     if (k === 'lb') o.weightKg = x / 2.20462;
     if (k === 'target') o.targetKg = x ? (o.metric ? x : x / 2.20462) : null;
+    if (k === 'targetDate') { const d = v ? new Date(v + 'T12:00') : null; o.targetDate = d && !isNaN(d) ? d.getTime() : null; }
   },
   obMetric(v, k, el) { ui.ob.metric = el.checked; render(); },
-  obGoal(v, k) { ui.ob.goals[k] = Math.max(0, num(v)); },
+  obGoal(v, k) { ui.ob.goals[k] = Math.max(0, num(v)); ui.ob.goalsEdited = true; },
 };
 const FORMS = {
   async search(form) {
@@ -925,7 +965,8 @@ const FORMS = {
     if (kg < 25 || kg > 350) { toast('That weight looks off'); return; }
     const today = store.weights.find(w => L.sameDay(w.date, new Date()));
     if (today) today.kg = kg; else store.weights.push({ id: L.uid(), date: Date.now(), kg });
-    store.profile.weightKg = kg; await L.save('weights', 'profile'); render(); toast('Weight saved');
+    store.profile.weightKg = kg; await L.save('weights', 'profile');
+    const changed = await autoUpdateGoals(); render(); toast(changed ? `Weight saved · daily target now ${kcal(store.profile.calorieGoal)} kcal` : 'Weight saved');
   },
   async key(form) {
     const v = form.querySelector('#key').value.trim(); if (!v) return;
@@ -981,6 +1022,7 @@ document.addEventListener('visibilitychange', () => {
 (async () => {
   await L.loadAll();
   if (new URLSearchParams(location.search).has('demo') && !store.profile) await seedDemo();
+  await autoUpdateGoals();
   render();
   if ('serviceWorker' in navigator && location.protocol === 'https:') navigator.serviceWorker.register('sw.js').catch(() => {});
 })();

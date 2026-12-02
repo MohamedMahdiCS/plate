@@ -3,7 +3,7 @@
 // anywhere except: Open Food Facts (barcode / search text) and, only when you use
 // a photo or text estimate, api.anthropic.com with your own key.
 
-import { FOODS } from './fooddb.js';
+import { FOODS } from './fooddb.js?v=3';
 
 // ---------- Storage (IndexedDB, one record per collection) ----------
 
@@ -106,13 +106,21 @@ export const ACTIVITY = {
 /// otherwise Mifflin-St Jeor (10·kg + 6.25·cm − 5·age + 5 male / −161 female).
 /// TDEE = BMR × activity, or your measured maintenance when Plate has learned it from your log.
 /// Daily target = TDEE ± weekly kg × 7700 kcal / 7.
-export function calcGoals({ sex, age, heightCm, weightKg, activity, goal, rate, bodyFat, targetKg, measuredTdee }) {
+export function calcGoals({ sex, age, heightCm, weightKg, activity, goal, rate, bodyFat, targetKg, measuredTdee, planMode, targetDate }) {
   const lbm = bodyFat > 3 && bodyFat < 60 ? weightKg * (1 - bodyFat / 100) : null;
   const mifflin = 10 * weightKg + 6.25 * heightCm - 5 * age + (sex === 'male' ? 5 : -161);
   const bmr = lbm ? 370 + 21.6 * lbm : mifflin;
   const formulaTdee = bmr * ACTIVITY[activity].m;
   const tdee = measuredTdee || formulaTdee;
-  const r = goal === 'maintain' ? 0 : rate;
+  // "By date" plans derive the pace from how far the target is and how long you have,
+  // so the daily calories follow the target weight. "Pace" plans use the chosen kg/week.
+  let r = goal === 'maintain' ? 0 : rate;
+  let dateWeeks = null;
+  if (goal !== 'maintain' && planMode === 'date' && targetDate && targetKg) {
+    dateWeeks = Math.max(1, (targetDate - Date.now()) / (7 * 864e5));
+    const rightWay = Math.sign(targetKg - weightKg) === (goal === 'gain' ? 1 : -1);
+    r = rightWay ? Math.abs(weightKg - targetKg) / dateWeeks : 0;
+  }
   const delta = r * 7700 / 7;
   let target = goal === 'lose' ? tdee - delta : goal === 'gain' ? tdee + delta : tdee;
   const warnings = [];
@@ -140,11 +148,14 @@ export function calcGoals({ sex, age, heightCm, weightKg, activity, goal, rate, 
   if (goal !== 'maintain' && targetKg && realRate > 0.01 && Math.sign(targetKg - weightKg) === (goal === 'gain' ? 1 : -1)) {
     weeks = Math.abs(weightKg - targetKg) / realRate;
     eta = addDays(new Date(), Math.round(weeks * 7)).getTime();
+    // A date plan that wasn't capped by the safety floor arrives on the chosen date
+    // (the tiny difference is only the rounding of calories to the nearest 10).
+    if (dateWeeks && Math.abs(realRate - r) / r < 0.08) { weeks = dateWeeks; eta = targetDate; }
   }
   return {
     bmr: Math.round(bmr), tdee: Math.round(tdee), formulaTdee: Math.round(formulaTdee), measured: !!measuredTdee,
     formula: lbm ? 'Katch-McArdle (uses your body fat %)' : 'Mifflin-St Jeor',
-    calories: target, protein, carbs, fat, water, warnings, weeks, eta, realRate,
+    calories: target, protein, carbs, fat, water, warnings, weeks, eta, realRate, plannedRate: r,
   };
 }
 
