@@ -1,6 +1,6 @@
 // Offline support: keeps the app's own files cached so Plate opens without internet.
 // Only Plate's own files are cached. API calls (Open Food Facts, Anthropic) are never cached.
-const VERSION = 'plate-v1';
+const VERSION = 'plate-v2';
 const SHELL = ['./', 'index.html', 'style.css', 'js/app.js', 'js/logic.js', 'js/fooddb.js', 'vendor/zxing.min.js',
   'manifest.webmanifest', 'icons/icon-192.png', 'icons/icon-512.png', 'icons/apple-touch-icon.png'];
 self.addEventListener('install', e => { e.waitUntil(caches.open(VERSION).then(c => c.addAll(SHELL))); self.skipWaiting(); });

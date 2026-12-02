@@ -101,27 +101,81 @@ export const ACTIVITY = {
   veryActive: { label: 'Athlete / physical job', detail: 'Training twice a day or manual labour', m: 1.9 },
 };
 
-/// BMR = 10·kg + 6.25·cm − 5·age + 5 (male) / −161 (female); TDEE = BMR × activity;
-/// target = TDEE ± weekly kg × 7700 / 7.
-export function calcGoals({ sex, age, heightCm, weightKg, activity, goal, rate }) {
-  const bmr = 10 * weightKg + 6.25 * heightCm - 5 * age + (sex === 'male' ? 5 : -161);
-  const tdee = bmr * ACTIVITY[activity].m;
-  const delta = (goal === 'maintain' ? 0 : rate) * 7700 / 7;
+/// Energy needs.
+/// BMR: Katch-McArdle (370 + 21.6 × lean mass) when body fat % is known (more accurate),
+/// otherwise Mifflin-St Jeor (10·kg + 6.25·cm − 5·age + 5 male / −161 female).
+/// TDEE = BMR × activity, or your measured maintenance when Plate has learned it from your log.
+/// Daily target = TDEE ± weekly kg × 7700 kcal / 7.
+export function calcGoals({ sex, age, heightCm, weightKg, activity, goal, rate, bodyFat, targetKg, measuredTdee }) {
+  const lbm = bodyFat > 3 && bodyFat < 60 ? weightKg * (1 - bodyFat / 100) : null;
+  const mifflin = 10 * weightKg + 6.25 * heightCm - 5 * age + (sex === 'male' ? 5 : -161);
+  const bmr = lbm ? 370 + 21.6 * lbm : mifflin;
+  const formulaTdee = bmr * ACTIVITY[activity].m;
+  const tdee = measuredTdee || formulaTdee;
+  const r = goal === 'maintain' ? 0 : rate;
+  const delta = r * 7700 / 7;
   let target = goal === 'lose' ? tdee - delta : goal === 'gain' ? tdee + delta : tdee;
   const warnings = [];
-  const floor = sex === 'male' ? 1500 : 1200;
-  if (target < floor) {
-    warnings.push(`Your rate would put you below ${floor} kcal/day, so the goal was raised to ${floor}. Consider a slower rate.`);
+  const floor = Math.max(sex === 'male' ? 1500 : 1200, Math.round(bmr / 10) * 10);
+  if (goal === 'lose' && target < floor) {
+    warnings.push(`That pace would put you under ${floor} kcal a day (your resting burn), so the goal was raised to ${floor}. A slower pace keeps more muscle.`);
     target = floor;
   }
-  if (goal === 'lose' && rate > weightKg * 0.01) warnings.push('Losing more than about 1% of body weight per week is aggressive and hard to sustain.');
+  if (goal === 'lose' && r > weightKg * 0.01) warnings.push('Losing more than about 1% of body weight a week is aggressive: expect more hunger and muscle loss.');
   target = Math.round(target / 10) * 10;
+
+  // Protein in grams per kg of a reference weight. When losing, use the target weight
+  // (or lean mass), so heavier bodies don't get an inflated number.
+  const ref = goal === 'lose' && targetKg && targetKg < weightKg ? targetKg : weightKg;
   const ppk = goal === 'lose' ? 2.0 : goal === 'gain' ? 1.8 : 1.6;
-  const protein = Math.min(Math.round(weightKg * ppk), Math.round(target * 0.35 / 4));
-  const fat = Math.round(target * 0.27 / 9);
+  let protein = Math.round(lbm && goal === 'lose' ? Math.max(lbm * 2.3, ref * 1.6) : ref * ppk);
+  protein = Math.min(protein, Math.round(target * 0.35 / 4));
+  const fat = Math.round(Math.max(ref * 0.7, target * 0.27 / 9));
   const carbs = Math.max(0, Math.round((target - protein * 4 - fat * 9) / 4));
   const water = Math.max(1500, Math.round(weightKg * 35 / 250) * 250);
-  return { bmr: Math.round(bmr), tdee: Math.round(tdee), calories: target, protein, carbs, fat, water, warnings };
+
+  // How long it takes, using the actual daily deficit (after any floor).
+  const realRate = Math.abs(tdee - target) * 7 / 7700;
+  let weeks = null, eta = null;
+  if (goal !== 'maintain' && targetKg && realRate > 0.01 && Math.sign(targetKg - weightKg) === (goal === 'gain' ? 1 : -1)) {
+    weeks = Math.abs(weightKg - targetKg) / realRate;
+    eta = addDays(new Date(), Math.round(weeks * 7)).getTime();
+  }
+  return {
+    bmr: Math.round(bmr), tdee: Math.round(tdee), formulaTdee: Math.round(formulaTdee), measured: !!measuredTdee,
+    formula: lbm ? 'Katch-McArdle (uses your body fat %)' : 'Mifflin-St Jeor',
+    calories: target, protein, carbs, fat, water, warnings, weeks, eta, realRate,
+  };
+}
+
+/// Learn your real maintenance from your own data: average logged intake minus the
+/// energy in your weight change (trend line through your weigh-ins × 7700 kcal/kg).
+export function adaptiveTDEE(entries, weights, days = 28) {
+  const end = startOfDay(new Date()), start = addDays(end, -days);
+  const tm = dayTotalsMap(entries);
+  const intakes = [];
+  for (let d = start; d < end; d = addDays(d, 1)) { const t = tm.get(dayKey(d)); if (t && t.cal > 300) intakes.push(t.cal); }
+  const ws = weights.filter(w => w.date >= start.getTime()).sort((a, b) => a.date - b.date);
+  const need = [];
+  if (intakes.length < 10) need.push(`log food on ${10 - intakes.length} more full day${10 - intakes.length === 1 ? '' : 's'}`);
+  if (ws.length < 4) need.push(`weigh in ${4 - ws.length} more time${4 - ws.length === 1 ? '' : 's'}`);
+  const spanDays = ws.length > 1 ? (ws[ws.length - 1].date - ws[0].date) / 864e5 : 0;
+  if (ws.length >= 4 && spanDays < 10) need.push('keep weighing in for at least 10 days');
+  if (need.length) return { ok: false, need, days: intakes.length, weighIns: ws.length };
+  const xs = ws.map(w => (w.date - ws[0].date) / 864e5), ys = ws.map(w => w.kg);
+  const mx = xs.reduce((a, b) => a + b) / xs.length, my = ys.reduce((a, b) => a + b) / ys.length;
+  const slope = xs.reduce((a, x, i) => a + (x - mx) * (ys[i] - my), 0) / xs.reduce((a, x) => a + (x - mx) ** 2, 0); // kg/day
+  const avgIntake = intakes.reduce((a, b) => a + b) / intakes.length;
+  const tdee = Math.round((avgIntake - slope * 7700) / 10) * 10;
+  return { ok: tdee > 1000 && tdee < 6000, tdee, avgIntake: Math.round(avgIntake), weeklyKg: slope * 7, days: intakes.length, weighIns: ws.length, need: tdee > 1000 && tdee < 6000 ? [] : ['log every meal on the days you log (the numbers look incomplete)'] };
+}
+
+/// Smoothed "trend" weight (exponential moving average), so daily water swings don't mislead.
+export function trendWeight(weights) {
+  const ws = [...weights].sort((a, b) => a.date - b.date);
+  let t = null;
+  for (const w of ws) t = t === null ? w.kg : t + 0.25 * (w.kg - t);
+  return t;
 }
 
 // ---------- Food drafts ----------
@@ -268,27 +322,35 @@ export const MODELS = {
   'claude-sonnet-5-5': { label: 'Sonnet 5.5 (balanced)', in: 2.0, out: 10.0, fallback: true },
   'claude-haiku-5-5': { label: 'Haiku 5.5 (cheapest)', in: 0.10, out: 0.50, fallback: false },
 };
-/// Typical photo: ~2,500 tokens in (image + prompt), ~1,200 out.
-export const typicalCost = id => { const m = MODELS[id] || MODELS['claude-opus-5-5']; return 2500 / 1e6 * m.in + 1200 / 1e6 * m.out; };
+/// Typical request: ~1,600 tokens per photo + ~1,400 prompt tokens in, ~2,200 out (careful reasoning + JSON).
+export const typicalCost = (id, photos = 1) => {
+  const m = MODELS[id] || MODELS['claude-opus-5-5'];
+  return (1400 + 1600 * photos) / 1e6 * m.in + 2200 / 1e6 * m.out;
+};
 
-const SYSTEM = `You are a careful nutrition estimator inside a personal calorie-tracking app. You identify each distinct food or drink and estimate its edible weight in grams, then its calories and macronutrients for that weight.
+const SYSTEM = `You are an expert dietitian estimating the nutrition of a meal for a personal calorie tracker. The user relies on your numbers to reach a weight goal, so accuracy matters more than speed. Work like a professional doing a visual portion assessment.
 
-Rules:
-- Split mixed plates into separate components (e.g. rice, curry chicken, fried egg, sambal) so the user can correct each one.
-- Estimate portion weight from visual cues: plate/bowl size (assume a standard ~26 cm dinner plate unless context says otherwise), utensils, hands, packaging.
-- Account for cooking oil, sauces, gravies, coconut milk and sugar in drinks; these are where most hidden calories are. Mention them in \`note\`.
-- Use typical nutrition values for the dish as prepared in its likely cuisine (any cuisine, including Malaysian, Chinese, Indian, Western).
-- Calories must roughly agree with macros (4 kcal/g protein, 4 kcal/g carbs, 9 kcal/g fat).
-- Be honest about uncertainty: \`confidence\` is "high" only when the food and the portion are both clear; "low" when the portion is hidden, ambiguous or it is a mixed dish of unknown recipe.
-- \`portion_description\` states the assumption in everyday terms (e.g. "about 1.5 cups cooked rice, ~230 g").
-- If there is no food in the input, return an empty \`items\` array and explain in \`notes\`.`;
+Method (do this reasoning before answering):
+1. Identify every distinct food, drink, sauce and garnish. Split mixed plates into components the user can correct (e.g. rice, curry chicken, fried egg, sambal, cucumber). Name each specifically, including the cooking method (fried, grilled, steamed, in coconut milk, etc.).
+2. Find a size reference: a standard dinner plate is ~26 cm across, a side plate ~20 cm, a rice bowl ~11–12 cm, a dinner fork ~19 cm, a tablespoon ~4 cm bowl, an adult hand ~18 cm long, a can 330 ml. If several photos are given they show the same meal from different angles: use the side views to judge height and depth.
+3. Estimate each item's dimensions and volume against that reference, then convert to edible grams with a typical density (cooked rice ~0.8 g/ml loosely packed, curries/stews ~1.0 g/ml, leafy salad ~0.1–0.2 g/ml, noodles ~0.6 g/ml). Exclude bones, shells and inedible parts.
+4. Use reference nutrition per 100 g for the food as it was most likely prepared (USDA FoodData Central, Malaysian Food Composition Database, or typical restaurant recipes for the cuisine), then scale to the estimated grams.
+5. Add the hidden calories explicitly: frying oil absorbed (deep-fried foods often absorb 8–15% of their weight in oil), oil used in stir-fries and gravies, coconut milk, butter, sugar and condensed milk in drinks, dressings. Put the oil/sauce assumption in \`note\`, or list a significant sauce/oil as its own item.
+6. Check: calories ≈ 4×protein + 4×carbs + 9×fat (within ~10%). Fix any item that doesn't add up.
+
+Output rules:
+- \`portion_description\` states the size assumption in everyday terms, e.g. "about 1 cup cooked rice, ~180 g (mound ~10 cm wide, ~5 cm high)".
+- \`confidence\`: "high" only when the food and its amount are both clear (e.g. a whole fruit, a packaged item, a weighed portion); "medium" for a clearly visible portion of a known dish; "low" when the portion is hidden, stacked, in an opaque container or the recipe is unknown.
+- \`clarifying_question\`: if ONE short question would change the total by more than ~15% (e.g. "Was the chicken fried with skin on?", "Is the drink sweetened?", "Did you eat all the rice?"), ask it; otherwise use an empty string.
+- If the user gives extra context or answers a question, treat it as fact and override what the image suggests.
+- If there is no food, return an empty \`items\` array and explain in \`notes\`.`;
 
 const CONF = { type: 'string', enum: ['low', 'medium', 'high'] };
 const SCHEMA = {
   type: 'object', additionalProperties: false,
-  required: ['items', 'meal_summary', 'overall_confidence', 'notes'],
+  required: ['items', 'meal_summary', 'overall_confidence', 'notes', 'clarifying_question'],
   properties: {
-    meal_summary: { type: 'string' }, overall_confidence: CONF, notes: { type: 'string' },
+    meal_summary: { type: 'string' }, overall_confidence: CONF, notes: { type: 'string' }, clarifying_question: { type: 'string' },
     items: {
       type: 'array', items: {
         type: 'object', additionalProperties: false,
@@ -303,21 +365,29 @@ const SCHEMA = {
   },
 };
 
-export async function estimate({ imageB64, text }) {
+/// images: base64 JPEGs (0–3). text: description or extra context.
+/// refine: { previous: <last estimate JSON>, answer: <user's answer / correction> } to improve the last estimate.
+export async function estimate({ images = [], text, refine }) {
   const s = store.settings;
   if (!s.apiKey) throw new Error('Add your Anthropic API key in Settings › Photo AI to use photo and text estimates.');
   const model = MODELS[s.model] ? s.model : 'claude-opus-5-5';
-  let prompt = imageB64 ? 'Estimate the foods in this photo.' : `Estimate the foods in this description: "${text}"`;
-  if (imageB64 && text?.trim()) prompt += `\nExtra context from the user: ${text.trim()}`;
+  let prompt = images.length
+    ? `Estimate the foods in ${images.length > 1 ? `these ${images.length} photos (the same meal from different angles)` : 'this photo'}.`
+    : `Estimate the foods in this description: "${text}"`;
+  if (images.length && text?.trim()) prompt += `\nContext from the user (treat as fact): ${text.trim()}`;
   if (s.region) prompt += `\nThe user usually eats in: ${s.region}.`;
-  const content = [];
-  if (imageB64) content.push({ type: 'image', source: { type: 'base64', media_type: 'image/jpeg', data: imageB64 } });
+  const content = images.map(b64 => ({ type: 'image', source: { type: 'base64', media_type: 'image/jpeg', data: b64 } }));
   content.push({ type: 'text', text: prompt });
+  const messages = [{ role: 'user', content }];
+  if (refine) {
+    const { cost, modelUsed, demo, ...prev } = refine.previous;
+    messages.push({ role: 'assistant', content: [{ type: 'text', text: JSON.stringify(prev) }] });
+    messages.push({ role: 'user', content: [{ type: 'text', text: `More information from the user (treat as fact): ${refine.answer}\nRe-estimate the whole meal with this in mind.` }] });
+  }
 
   const body = {
-    model, max_tokens: 16000, system: SYSTEM,
-    messages: [{ role: 'user', content }],
-    output_config: { effort: 'medium', format: { type: 'json_schema', schema: SCHEMA } },
+    model, max_tokens: 16000, system: SYSTEM, messages,
+    output_config: { effort: model === 'claude-haiku-5-5' ? 'medium' : 'high', format: { type: 'json_schema', schema: SCHEMA } },
   };
   const headers = {
     'content-type': 'application/json',
@@ -334,8 +404,9 @@ export async function estimate({ imageB64, text }) {
     j = await r.json();
   } catch (e) { throw new Error('Network problem: ' + e.message); }
   if (!r.ok) {
-    if (r.status === 401 || r.status === 403) throw new Error('The API key was rejected. Check it in Settings › Photo AI.');
+    if (r.status === 401 || r.status === 403) throw new Error('The API key was rejected. Check it in Settings › Photo AI (Anthropic keys start with "sk-ant-").');
     if (r.status === 429) throw new Error('Too many requests right now. Wait a moment and try again.');
+    if (r.status === 400 && /credit|billing/i.test(j?.error?.message || '')) throw new Error('Your Anthropic account is out of credit. Top up at console.anthropic.com › Billing.');
     throw new Error(`API error ${r.status}: ${j?.error?.message || 'Unknown error'}`);
   }
   if (j.stop_reason === 'refusal') throw new Error('The model declined to analyse this. Try another photo or log it manually.');
@@ -354,6 +425,7 @@ export function demoEstimate() {
   return new Promise(res => setTimeout(() => res({
     demo: true, cost: 0, modelUsed: 'demo',
     meal_summary: 'Coconut rice plate with fried chicken, egg and sambal', overall_confidence: 'medium',
+    clarifying_question: 'Was the chicken skin eaten, or removed?',
     notes: 'DEMO SAMPLE: a built-in example, not a real analysis of your photo. Add an API key in Settings for real estimates.',
     items: [
       { name: 'White rice (coconut rice)', estimated_grams: 180, portion_description: 'About 1 cup cooked, ~180 g', calories: 290, protein_g: 5, carbs_g: 50, fat_g: 7, confidence: 'medium', note: 'Cooked in coconut milk, which adds fat.' },
